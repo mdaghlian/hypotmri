@@ -286,6 +286,12 @@ def get_labels(filepath: str) -> tuple:
     task_match = re.search(r'task-([a-zA-Z0-9]+)', name)
     run_label  = 'run-{}'.format(run_match.group(1))  if run_match  else ''
     task_label = 'task-{}'.format(task_match.group(1)) if task_match else 'task-unknown'
+    # acq is folded into task_label ('task-pRF_acq-RE') so runs that differ only in acq
+    # (e.g. csfid MD ses-03 RE/LE monocular pRF, both run-1..3) get distinct names and
+    # matches everywhere task_label + run_label are joined. No acq -> unchanged (2026-12-01).
+    acq_match  = re.search(r'_acq-([a-zA-Z0-9]+)', name)
+    if task_match and acq_match:
+        task_label += '_acq-{}'.format(acq_match.group(1))
     return run_label, task_label
 
 
