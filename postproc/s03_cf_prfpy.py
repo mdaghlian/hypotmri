@@ -32,6 +32,19 @@ Arguments:
     --roi-src       fs label to use as source for CF model (default: b14_V1.)
     --roi-target    fs label to use as target for CF model (default: all)
     --target-morph  number of dilation steps to grow the target roi by (default: 0)
+    --settings      settings .yml to use instead of $PIPELINE_DIR/postproc/project_<project>*.yml
+    --gdist-method  geodesic distances within the source ROI: 'exact' (default; `gdist` package, pip tvb-gdist)
+                    or 'heat' (pycortex heat-method approximation; needs numexpr)
+
+Geodesic distances (2026-12-02)
+-------------------------------
+Computed on the source-ROI submesh of the pial surface and cached in the INPUT folder as
+<sub>_gdist_hemi-<h>_roi_src-<roi>_method-<exact|heat>.npy (older caches without "_method-" were heat-method and are
+ignored). On sub-260624MD's V1 (csfid) the heat method was asymmetric by up to 9 mm and differed from the exact
+distances by a median 2.6 mm (5th-95th percentile -1.5 to +10 mm).
+Label vertices that are in no triangle of the submesh have no path to any other vertex, and both methods return 0 mm
+for those pairs ("0 mm from every source vertex"). Every off-diagonal 0 is therefore set to UNREACHABLE_MM, which
+gives those pairs a CF weight of 0.
 
 Usage example
 -------------
@@ -112,6 +125,26 @@ def _load_gii_run(task, run_folder):
         run_data.append(arr_LR)
     return run_data
 
+UNREACHABLE_MM = 1000.0   # distance given to pairs with no path between them (Gaussian weight 0 for any sigma grid)
+
+
+def source_geodesic_distances(mesh_info_hemi, src_mask_hemi, method='exact'):
+    '''Pairwise geodesic distances (mm) within the source ROI submesh; unreachable pairs set to UNREACHABLE_MM.'''
+    gdist_method = {'exact': 'gdist', 'heat': 'pycortex'}[method]
+    gdist = dpu_pairwise_geodesic_distance(mesh_info_hemi, src_mask_hemi, gdist_method=gdist_method, m=100.0)
+    if hasattr(gdist, 'toarray'):   # gdist.local_gdist_matrix returns a sparse matrix
+        gdist = gdist.toarray()
+    return mark_unreachable(np.asarray(gdist, dtype=float))
+
+
+def mark_unreachable(gdist):
+    '''Set off-diagonal zeros (no path: isolated label vertices) to UNREACHABLE_MM, in place; report how many.'''
+    off_zero = (gdist == 0) & ~np.eye(len(gdist), dtype=bool)
+    if off_zero.any():
+        print(f'  {off_zero.sum()} source-vertex pairs with no path set to {UNREACHABLE_MM} mm')
+    gdist[off_zero] = UNREACHABLE_MM
+    return gdist
+
 # ---------------------------------------------------------------------------
 # Step functions
 # ---------------------------------------------------------------------------
@@ -124,11 +157,17 @@ def psc_concat(
     ):
     run_data = _load_gii_run(task,subject_input_dir)
     psc_data = []
+    baseline = prf_settings.get('psc_baseline', None)
     for run in run_data:
-        psc_chop = raw_ts_to_average_psc(
-            run,
-            baseline=prf_settings.get('psc_baseline', None)
-            )[:,prf_settings["vols_to_chop"]:]
+        if baseline == 'mean':
+            # scale to 100 / run mean, then centre on the run mean (csfid's psc_baseline: 'mean'; cvl_utils'
+            # percent_change would treat the string as "median of the whole run")
+            scale = np.nan_to_num(100 / run.mean(axis=1))
+            psc_run = run * scale[:, None]
+            psc_run = psc_run - psc_run.mean(axis=1, keepdims=True)
+        else:
+            psc_run = raw_ts_to_average_psc(run, baseline=baseline)
+        psc_chop = psc_run[:,prf_settings["vols_to_chop"]:]
         psc_data.append(psc_chop)
     psc_data = np.concatenate(psc_data, axis=-1)
     np.save(psc_file, psc_data)
@@ -149,6 +188,8 @@ def run_pipeline(
     roi_src : str,
     roi_target : str,
     target_morph : int = 0,
+    settings_file : str = None,
+    gdist_method : str = 'exact',
     overwrite: dict = None,
     skip: dict = None,
 ) -> dict:
@@ -175,7 +216,11 @@ def run_pipeline(
             )
         sk.update(skip)
     
-    prf_settings, dm = get_dm_and_settings(task,project)
+    if settings_file:   # e.g. the csfid repo's config/project_csfid.yml (2026-12-01)
+        with open(settings_file) as f:
+            prf_settings = yaml.safe_load(f)
+    else:
+        prf_settings, dm = get_dm_and_settings(task,project)
     b14 = load_benson14_info(subject, fs_dir)
     input_dir     = str(Path(
         os.path.join(bids_dir, 'derivatives', input_file)
@@ -244,21 +289,21 @@ def run_pipeline(
         # Get geodesic distance & appropriate masks
         # ------------------------------------------------------------------
         gdist_file = os.path.join(
-            subject_input_dir, f'{subject}_gdist_hemi-{hemi}_roi_src-{roi_src}.npy')
+            subject_input_dir, f'{subject}_gdist_hemi-{hemi}_roi_src-{roi_src}_method-{gdist_method}.npy')
         if not check_skip(
             {'gdist': gdist_file},
             ow['gdist'],
             'gdist',
             force_skip=sk['gdist'],
         ):
-            gdist = dpu_pairwise_geodesic_distance(
-                gm.mesh_info['pial'][hemi], 
-                roi_src_mask[gm.hemi_masks[hemi]], 
-                m=100.0
+            gdist = source_geodesic_distances(
+                gm.mesh_info['pial'][hemi],
+                roi_src_mask[gm.hemi_masks[hemi]],
+                method=gdist_method,
                 )
             np.save(gdist_file, gdist)
         else:
-            gdist = np.load(gdist_file)
+            gdist = mark_unreachable(np.load(gdist_file))   # no-op for caches written by this version
 
         # ------------------------------------------------------------------
         # Prep prfpy objects 
@@ -357,6 +402,11 @@ def _build_parser() -> argparse.ArgumentParser:
                    help='ROI source region (default benson 14 V1)', required=True)
     p.add_argument('--roi-target', default='b14_ALL',
                    help='ROI of target region: default benson 14 ALL', required=True)
+    p.add_argument('--settings', default=None,
+                   help='settings .yml to use instead of $PIPELINE_DIR/postproc/project_<project>*.yml '
+                        '(only psc_baseline, vols_to_chop and sigma_grid are read)')
+    p.add_argument('--gdist-method', default='exact', choices=['exact', 'heat'],
+                   help="geodesic distances in the source ROI: exact (gdist package) or heat (pycortex, approximate)")
     p.add_argument('--target-morph', type=int, default=0,
                    help='Number of dilation steps to grow the target roi by before fitting '
                         '(0 = no growth; negative values erode instead)')
@@ -421,6 +471,8 @@ def main():
         roi_src         = args.roi_src,
         roi_target      = args.roi_target,
         target_morph    = args.target_morph,
+        settings_file   = args.settings,
+        gdist_method    = args.gdist_method,
         overwrite       = overwrite,
         skip            = skip,
     )
