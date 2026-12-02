@@ -99,20 +99,32 @@ def run_pipeline(
         pd_combined[f'b14_{k}'] = b14[k]
 
     # --- PRF FILES ---
-    prf_path = Path(opj(bids_dir, 'derivatives',prf_file, subject))
-    print(opj(bids_dir, prf_file, subject))
-    prf_csvs = list(prf_path.rglob('*iter*.csv'))
-    if not prf_csvs:
-        print(f'No PRF csv files found in {prf_path}')
-    pd_combined = {}
+    prf_csvs = []
+    if prf_file is None:
+        print('  [skip] pRF: no --prf-file given')
+    else:
+        prf_path = Path(opj(bids_dir, 'derivatives',prf_file, subject))
+        print(prf_path)
+        prf_csvs = list(prf_path.rglob('*iter*.csv'))
+        if not prf_csvs:
+            print(f'No PRF csv files found in {prf_path}')
     def _find_pattern(csv, target):
         match = re.search(rf'(?<=_{target}-)[^_]+', csv.name)
         return match.group() if match else None
+    loaded = {}     # column prefix -> file it came from
+    def _check_clash(prefix, csv):
+        # Column names do not include the ROI, so a second file would silently replace the first
+        if prefix in loaded:
+            raise ValueError(
+                f'Two files give the same columns ({prefix}_*):\n  {loaded[prefix]}\n  {csv}\n'
+                'Keep one ROI (or source/target pair) per session and task in each input folder.')
+        loaded[prefix] = csv
     for prf_csv in prf_csvs:
         
         model   = _find_pattern(prf_csv, 'model')
         task    = _find_pattern(prf_csv, 'task')
         session = _find_pattern(prf_csv, 'ses')
+        _check_clash(f'pRF_ses-{session}_{model}_{task}', prf_csv)
 
         pd_load = pd.read_csv(prf_csv)
         index = pd_load['index'].values
@@ -128,16 +140,21 @@ def run_pipeline(
 
 
     # --- CF FILES ---
-    cf_path = Path(opj(bids_dir, 'derivatives', cf_file, subject))
-    print(opj(bids_dir, cf_file, subject))
-    cf_csvs = list(cf_path.rglob('*cf.csv'))
-    if not cf_csvs:
-        print(f'No CF csv files found in {cf_path}')
+    cf_csvs = []
+    if cf_file is None:
+        print('  [skip] CF: no --cf-file given')
+    else:
+        cf_path = Path(opj(bids_dir, 'derivatives', cf_file, subject))
+        print(cf_path)
+        cf_csvs = list(cf_path.rglob('*cf.csv'))
+        if not cf_csvs:
+            print(f'No CF csv files found in {cf_path}')
 
     for cf_csv in cf_csvs:
         # Fix pattern: [^_]+ matches one or more non-underscore characters
         task    = _find_pattern(cf_csv, 'task')
         session = _find_pattern(cf_csv, 'ses')
+        _check_clash(f'cf_ses-{session}_{task}', cf_csv)
 
         pd_load = pd.read_csv(cf_csv)
         index   = pd_load['index'].values
@@ -156,7 +173,7 @@ def run_pipeline(
         # --- b14 derived CF parameters ---
         for p in ['ecc', 'pol', 'size']:
             tkey = f'cf_b14{session}_{task}_{p}'
-            centre_key = np.array([b14['ecc'][int(c)] for c in centre])
+            centre_key = np.array([b14[p][int(c)] for c in centre])
             pd_combined[tkey] = np.zeros(total_n_vx) * np.nan
             pd_combined[tkey][index] = centre_key.copy()
         print(f'Added b14-derived CF parameters for {session} {task}')
