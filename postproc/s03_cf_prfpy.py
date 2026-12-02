@@ -43,8 +43,8 @@ Computed on the source-ROI submesh of the pial surface and cached in the INPUT f
 ignored). On sub-260624MD's V1 (csfid) the heat method was asymmetric by up to 9 mm and differed from the exact
 distances by a median 2.6 mm (5th-95th percentile -1.5 to +10 mm).
 Label vertices that are in no triangle of the submesh have no path to any other vertex, and both methods return 0 mm
-for those pairs ("0 mm from every source vertex"). Every off-diagonal 0 is therefore set to UNREACHABLE_MM, which
-gives those pairs a CF weight of 0.
+for those pairs ("0 mm from every source vertex"). Pairs in different connected components of the submesh are
+therefore set to UNREACHABLE_MM, which gives them a CF weight of 0.
 
 Usage example
 -------------
@@ -78,7 +78,9 @@ import pandas as pd
 
 from dpu_mini.fs_tools import dpu_load_roi
 from dpu_mini.mesh_maker import GenMeshMaker
-from dpu_mini.mesh_format import dpu_pairwise_geodesic_distance, dpu_morph_roi
+from dpu_mini.mesh_format import dpu_pairwise_geodesic_distance, dpu_morph_roi, dpu_submesh_from_mesh
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
 from dpu_mini.stats import dpu_coord_convert
 
 
@@ -134,15 +136,16 @@ def source_geodesic_distances(mesh_info_hemi, src_mask_hemi, method='exact'):
     gdist = dpu_pairwise_geodesic_distance(mesh_info_hemi, src_mask_hemi, gdist_method=gdist_method, m=100.0)
     if hasattr(gdist, 'toarray'):   # gdist.local_gdist_matrix returns a sparse matrix
         gdist = gdist.toarray()
-    return mark_unreachable(np.asarray(gdist, dtype=float))
-
-
-def mark_unreachable(gdist):
-    '''Set off-diagonal zeros (no path: isolated label vertices) to UNREACHABLE_MM, in place; report how many.'''
-    off_zero = (gdist == 0) & ~np.eye(len(gdist), dtype=bool)
-    if off_zero.any():
-        print(f'  {off_zero.sum()} source-vertex pairs with no path set to {UNREACHABLE_MM} mm')
-    gdist[off_zero] = UNREACHABLE_MM
+    gdist = np.asarray(gdist, dtype=float)
+    # Unreachable = in different connected components of the submesh. (Not "distance == 0": the heat method also
+    # returns 0 for some reachable pairs.)
+    faces = dpu_submesh_from_mesh(mesh_info=mesh_info_hemi, submesh_bool=src_mask_hemi)['faces']
+    edges = np.vstack([faces[:, [0, 1]], faces[:, [1, 2]]])
+    adj = coo_matrix((np.ones(len(edges)), (edges[:, 0], edges[:, 1])), shape=gdist.shape)
+    label = connected_components(adj, directed=False)[1]
+    unreachable = label[:, None] != label[None, :]
+    gdist[unreachable] = UNREACHABLE_MM
+    print(f'  {unreachable.sum()} source-vertex pairs with no path set to {UNREACHABLE_MM} mm')
     return gdist
 
 # ---------------------------------------------------------------------------
@@ -303,7 +306,7 @@ def run_pipeline(
                 )
             np.save(gdist_file, gdist)
         else:
-            gdist = mark_unreachable(np.load(gdist_file))   # no-op for caches written by this version
+            gdist = np.load(gdist_file)
 
         # ------------------------------------------------------------------
         # Prep prfpy objects 
