@@ -163,14 +163,15 @@ def psc_concat(
     baseline = prf_settings.get('psc_baseline', None)
     for run in run_data:
         if baseline == 'mean':
-            # scale to 100 / run mean, then centre on the run mean (csfid's psc_baseline: 'mean'; cvl_utils'
-            # percent_change would treat the string as "median of the whole run")
+            # scale to 100 / run mean, drop the dummies, then centre on the mean of the kept volumes, so every
+            # concatenated run has mean 0 (csfid's psc_baseline: 'mean'; cvl_utils' percent_change would treat the
+            # string as "median of the whole run")
             scale = np.nan_to_num(100 / run.mean(axis=1))
-            psc_run = run * scale[:, None]
-            psc_run = psc_run - psc_run.mean(axis=1, keepdims=True)
+            psc_chop = (run * scale[:, None])[:,prf_settings["vols_to_chop"]:]
+            psc_chop = psc_chop - psc_chop.mean(axis=1, keepdims=True)
         else:
             psc_run = raw_ts_to_average_psc(run, baseline=baseline)
-        psc_chop = psc_run[:,prf_settings["vols_to_chop"]:]
+            psc_chop = psc_run[:,prf_settings["vols_to_chop"]:]
         psc_data.append(psc_chop)
     psc_data = np.concatenate(psc_data, axis=-1)
     np.save(psc_file, psc_data)
